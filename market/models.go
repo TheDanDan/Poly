@@ -17,16 +17,16 @@ type Market struct {
 	WinningOut ShareType
 
 	// Liquidity Pool (CPMM: YesPool * NoPool = K)
-	YesPool float64
-	NoPool  float64
-	K       float64
+	YesPool int64
+	NoPool  int64
+	K       int64
 }
 
 type User struct {
 	ID      string
-	Balance float64
+	Balance int64
 	// MarketID -> ShareType -> Amount
-	Shares map[int]map[ShareType]float64
+	Shares map[int]map[ShareType]int64
 }
 
 // Global state (In-Memory for MVP)

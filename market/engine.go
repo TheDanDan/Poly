@@ -5,7 +5,8 @@ import (
 )
 
 // Buy executes a trade
-func (s *State) Buy(userID string, marketID int, outcome ShareType, amount float64) (string, error) {
+// amount is in Satoshis
+func (s *State) Buy(userID string, marketID int, outcome ShareType, amount int64) (string, error) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
@@ -13,12 +14,12 @@ func (s *State) Buy(userID string, marketID int, outcome ShareType, amount float
 	user, exists := s.Users[userID]
 	if !exists {
 		// Auto-register (or error, but safer to auto-register for now)
-		user = &User{ID: userID, Balance: 1000.0, Shares: make(map[int]map[ShareType]float64)}
+		user = &User{ID: userID, Balance: 1000 * Polys, Shares: make(map[int]map[ShareType]int64)}
 		s.Users[userID] = user
 	}
 
 	if user.Balance < amount {
-		return "", fmt.Errorf("insufficient balance. You have %.2f", user.Balance)
+		return "", fmt.Errorf("insufficient balance. You have %.8f", float64(user.Balance)/float64(Polys))
 	}
 
 	// 2. Validate Market
@@ -38,18 +39,20 @@ func (s *State) Buy(userID string, marketID int, outcome ShareType, amount float
 
 	// 5. Update Portfolio
 	if user.Shares[marketID] == nil {
-		user.Shares[marketID] = make(map[ShareType]float64)
+		user.Shares[marketID] = make(map[ShareType]int64)
 	}
 	user.Shares[marketID][outcome] += sharesOut
 
 	// Get new probability for display
 	prob := market.GetProb() * 100
-	if outcome == ShareNo {
-		// Prob of "No" is 1 - Prob(Yes)
-		// But let's just show Prob(Yes) usually
-	}
 
-	return fmt.Sprintf("Bought %.2f shares of %s in Market %d. New Price: %.1f%%", sharesOut, outcome, marketID, prob), nil
+	// Display shares bought as units (assuming 1 share = 1 Sat unit? No, shares are scaled too)
+	// We'll just print raw shares for now or maybe scaled?
+	// If the user said "same size money", maybe shares should also be displayed as BTC?
+	// Let's display shares as float with 8 decimals too.
+	sharesDisplay := float64(sharesOut) / float64(Polys)
+
+	return fmt.Sprintf("Bought %.8f shares of %s in Market %d. New Price: %.1f%%", sharesDisplay, outcome, marketID, prob), nil
 }
 
 // Resolve markets
@@ -70,17 +73,15 @@ func (s *State) Resolve(marketID int, outcome ShareType) (string, error) {
 
 	// Payout Loop (Inefficient for large scale, fine for bot)
 	count := 0
-	totalPayout := 0.0
+	totalPayout := int64(0)
 
 	for _, user := range s.Users {
 		if sharesMap, ok := user.Shares[marketID]; ok {
 			winningShares := sharesMap[outcome]
 			if winningShares > 0 {
 				// Payout 1.0 currency per share?
-				// In LMSR, "shares" usually payout $1 if win.
-				// Our cost function was calculating cost for these unit shares.
-				// So yes, payout is 1.0 * shares.
-				payout := winningShares // 1.0 per share
+				// Yes, if shares are in Sats, and we payout 1:1, then it works.
+				payout := winningShares
 				user.Balance += payout
 				totalPayout += payout
 				count++
@@ -88,5 +89,7 @@ func (s *State) Resolve(marketID int, outcome ShareType) (string, error) {
 		}
 	}
 
-	return fmt.Sprintf("Market %d resolved to %s. Paid out %.2f to %d users.", marketID, outcome, totalPayout, count), nil
+	totalPayoutDisplay := float64(totalPayout) / float64(Polys)
+
+	return fmt.Sprintf("Market %d resolved to %s. Paid out %.8f to %d users.", marketID, outcome, totalPayoutDisplay, count), nil
 }

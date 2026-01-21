@@ -84,7 +84,9 @@ func (b *Bot) RegisterCommands() {
 // Core Logic Methods (Shared)
 func (b *Bot) LogicBalance(userID, username string) string {
 	user := b.State.GetUser(userID)
-	return fmt.Sprintf("User %s has %.2f points.", username, user.Balance)
+	// Display as BTC (div 1e8)
+	balanceDisplay := float64(user.Balance) / float64(market.Polys)
+	return fmt.Sprintf("User %s has %.8f points.", username, balanceDisplay)
 }
 
 func (b *Bot) LogicMarkets() string {
@@ -111,6 +113,9 @@ func (b *Bot) LogicCreate(userID, question string) string {
 }
 
 func (b *Bot) LogicBuy(userID string, marketID int, outcomeStr string, amount float64) string {
+	// Convert amount (float) to Satoshis (int64)
+	amountSats := int64(amount * float64(market.Polys))
+
 	// Normalize outcome
 	outcomeStr = strings.ToUpper(outcomeStr)
 	var outcome market.ShareType
@@ -123,7 +128,7 @@ func (b *Bot) LogicBuy(userID string, marketID int, outcomeStr string, amount fl
 		return "Invalid outcome. Use YES or NO."
 	}
 
-	msg, err := b.State.Buy(userID, marketID, outcome, amount)
+	msg, err := b.State.Buy(userID, marketID, outcome, amountSats)
 	if err != nil {
 		return "Error: " + err.Error()
 	}

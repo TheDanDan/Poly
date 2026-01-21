@@ -4,11 +4,14 @@ import (
 	"math"
 )
 
+const Polys int64 = 100_000_000
+
 // Initial Liquidity per side for new markets
-const InitialLiquidity = 100.0
+// 100.0 (previous) * Sats
+var InitialLiquidity int64 = 100 * Polys
 
 // CreateMarket initializes a new market with equal yes/no pools.
-// K = 100 * 100 = 10,000
+// K = 100 * 100 = 10,000 (scaled by Sats^2)
 func (s *State) CreateMarket(question, creatorID string) *Market {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -20,7 +23,10 @@ func (s *State) CreateMarket(question, creatorID string) *Market {
 		Resolved:  false,
 		YesPool:   InitialLiquidity,
 		NoPool:    InitialLiquidity,
-		K:         InitialLiquidity * InitialLiquidity,
+		// K is techincally Yes * No, but for LMSR constant product isn't exactly matching K in the CPMM sense in the same way.
+		// However, we'll store it as product if needed, though K isn't really used for LMSR cost function directly.
+		// Let's keep it consistent with previous logic:
+		K: InitialLiquidity * InitialLiquidity,
 	}
 	s.Markets[s.NextID] = m
 	s.NextID++
@@ -34,61 +40,71 @@ func (s *State) GetUser(userID string) *User {
 	if _, ok := s.Users[userID]; !ok {
 		s.Users[userID] = &User{
 			ID:      userID,
-			Balance: 1000.0, // Start with 1000 points
-			Shares:  make(map[int]map[ShareType]float64),
+			Balance: 1000 * Polys, // Start with 1,000.00 BTC worth of stats (big rich!) or just 1000 sats?
+			// Previous was 1000.0. User likely meant "units".
+			// If we treat 1.0 as 1 BTC, then 1000 * Sats is correct for "same size money".
+			Shares: make(map[int]map[ShareType]int64),
 		}
 	}
 	return s.Users[userID]
 }
 
-// CalculateBuy returns shares received for a given input amount
-// Based on Constant Product: (PoolA + Input) * (PoolB - Output) = K
-// Output = PoolB - (K / (PoolA + Input))
-
 // LMSR Cost function
-func (m *Market) LMSRCost(yes, no float64) float64 {
-	b := 100.0 // Liquidity parameter
-	return b * math.Log(math.Exp(yes/b)+math.Exp(no/b))
+// Inputs are in Satoshis (int64).
+// Returns Cost in Satoshis (int64).
+func (m *Market) LMSRCost(yes, no int64) int64 {
+	b := 100.0 * float64(Polys) // Liquidity parameter, scaled
+	// Convert int64 -> float64 for math
+	yF := float64(yes)
+	nF := float64(no)
+
+	costF := b * math.Log(math.Exp(yF/b)+math.Exp(nF/b))
+	return int64(math.Ceil(costF)) // Ceil to ensure we don't undercharge? Or Round? Standard is usually Ceil for cost.
 }
 
-// Buy calculates shares for a given dollar amount
-// Returns shares purchased
-func (m *Market) ExecuteBuy(outcome ShareType, investAmount float64) float64 {
-	b := 100.0
+// ExecuteBuy calculates shares for a given amount
+// investAmount is in Satoshis
+// Returns shares purchased in Satoshis
+func (m *Market) ExecuteBuy(outcome ShareType, investAmount int64) int64 {
+	b := 100.0 * float64(Polys)
 
-	// Current Pools (representing outstanding shares really)
-	// For LMSR, YesPool and NoPool track "Quantity of shares outstanding".
-	// Initial state: 0, 0 cost is b * ln(2).
+	// Convert Pools to float
+	yesF := float64(m.YesPool)
+	noF := float64(m.NoPool)
 
-	// Wait, we initialized pools to 100. Let's say that's our baseline.
-
-	currentCost := m.LMSRCost(m.YesPool, m.NoPool)
-	newTotalCost := currentCost + investAmount
+	currentCostF := b * math.Log(math.Exp(yesF/b)+math.Exp(noF/b))
+	newTotalCostF := currentCostF + float64(investAmount)
 
 	// Solving for new shares count
 	// exp(Cost/b) = exp(Yes/b) + exp(No/b)
-	// We are increasing ONE of them.
-
-	// exp((Cost+Invest)/b) = exp(NewYes/b) + exp(No/b)
-	term := math.Exp(newTotalCost / b)
+	term := math.Exp(newTotalCostF / b)
 
 	if outcome == ShareYes {
 		// exp(NewYes/b) = term - exp(No/b)
-		val := term - math.Exp(m.NoPool/b)
-		if val <= 0 {
-			return 0
-		} // Should not happen with log math
-		newYes := b * math.Log(val)
-		sharesBought := newYes - m.YesPool
-		m.YesPool = newYes
-		return sharesBought
-	} else {
-		// outcome == ShareNo
-		val := term - math.Exp(m.YesPool/b)
+		val := term - math.Exp(noF/b)
 		if val <= 0 {
 			return 0
 		}
-		newNo := b * math.Log(val)
+		newYesF := b * math.Log(val)
+		// Let's use Round or Ceil. Ideally matches cost func.
+		// If we use Floor for shares bought, we are safer for the system (user gets slightly less).
+		newYes := int64(math.Floor(newYesF)) // Be conservative on shares given? Or exact?
+
+		sharesBought := newYes - m.YesPool
+		m.YesPool = newYes
+		// Note: YesPool increasing means price of Yes goes UP.
+		// The pool here represents "outstanding shares" roughly in LMSR formulation used here.
+
+		return sharesBought
+	} else {
+		// outcome == ShareNo
+		val := term - math.Exp(yesF/b)
+		if val <= 0 {
+			return 0
+		}
+		newNoF := b * math.Log(val)
+		newNo := int64(math.Floor(newNoF))
+
 		sharesBought := newNo - m.NoPool
 		m.NoPool = newNo
 		return sharesBought
@@ -97,9 +113,12 @@ func (m *Market) ExecuteBuy(outcome ShareType, investAmount float64) float64 {
 
 // GetProb returns current probability of Yes
 func (m *Market) GetProb() float64 {
-	b := 100.0
+	b := 100.0 * float64(Polys)
+	yesF := float64(m.YesPool)
+	noF := float64(m.NoPool)
+
 	// Prob(Yes) = e^(Yes/b) / (e^(Yes/b) + e^(No/b))
-	expYes := math.Exp(m.YesPool / b)
-	expNo := math.Exp(m.NoPool / b)
+	expYes := math.Exp(yesF / b)
+	expNo := math.Exp(noF / b)
 	return expYes / (expYes + expNo)
 }
